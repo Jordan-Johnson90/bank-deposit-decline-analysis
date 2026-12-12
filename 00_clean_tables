@@ -1,0 +1,71 @@
+-- =============================================================================
+-- 00_clean_tables.sql
+-- Turn the raw_* tables (as loaded from CSV) into clean_* tables.
+-- Every fix here is a documented assumption; see docs/sql_walkthrough.md.
+-- =============================================================================
+
+-- 1) Customers: standardize state codes (trim + upper-case); blanks -> 'UNKNOWN'
+CREATE OR REPLACE TABLE clean_customers AS
+SELECT customer_id,
+       age_band,
+       COALESCE(NULLIF(UPPER(TRIM(state)), ''), 'UNKNOWN') AS state,
+       wealth_segment,
+       est_assets_band,
+       acquisition_channel,
+       open_date,
+       is_new_in_window,
+       signup_bonus_flag
+FROM raw_customers;
+
+-- 2) Accounts: no known issues, copied for consistency
+CREATE OR REPLACE TABLE clean_accounts AS
+SELECT * FROM raw_accounts;
+
+-- 3) Monthly balances: dedupe, fix negative balances, fill missing months
+CREATE OR REPLACE TABLE clean_monthly_balances AS
+WITH deduped AS (
+    -- ROW_NUMBER() keeps exactly one row per (account, month)
+    SELECT account_id, month_start, end_balance, status
+    FROM raw_monthly_balances
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY account_id, month_start ORDER BY end_balance DESC) = 1
+),
+months AS (
+    SELECT DISTINCT month_start FROM raw_monthly_balances
+),
+bounds AS (
+    -- the span of months each account SHOULD have a row for
+    SELECT a.account_id,
+           GREATEST(DATE_TRUNC('month', a.open_date), (SELECT MIN(month_start) FROM months)) AS first_m,
+           COALESCE(DATE_TRUNC('month', a.close_date), (SELECT MAX(month_start) FROM months)) AS last_m
+    FROM raw_accounts a
+),
+spine AS (
+    -- one row for every account x month it should exist
+    SELECT b.account_id, m.month_start
+    FROM bounds b
+    JOIN months m ON m.month_start BETWEEN b.first_m AND b.last_m
+),
+joined AS (
+    SELECT s.account_id,
+           s.month_start,
+           CASE WHEN d.end_balance < 0 THEN ABS(d.end_balance) ELSE d.end_balance END AS end_balance,
+           d.status,
+           (d.account_id IS NULL) AS was_imputed
+    FROM spine s
+    LEFT JOIN deduped d USING (account_id, month_start)
+)
+SELECT account_id,
+       CAST(month_start AS DATE) AS month_start,
+       -- carry the last known balance forward over missing months
+       LAST_VALUE(end_balance IGNORE NULLS) OVER (
+           PARTITION BY account_id ORDER BY month_start
+           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS end_balance,
+       COALESCE(status, 'open') AS status,
+       was_imputed
+FROM joined;
+
+-- 4) Everything else is copied as-is
+CREATE OR REPLACE TABLE clean_direct_deposit AS SELECT * FROM raw_direct_deposit_status;
+CREATE OR REPLACE TABLE clean_service_events AS SELECT * FROM raw_service_events;
+CREATE OR REPLACE TABLE clean_marketing_spend AS SELECT * FROM raw_marketing_spend;
+CREATE OR REPLACE TABLE clean_market_rates AS SELECT * FROM raw_market_rates;
