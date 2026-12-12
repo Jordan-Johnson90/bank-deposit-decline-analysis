@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""
+01_generate_data.py
+-------------------
+Generates a SYNTHETIC retail-bank dataset (fictional "Meridian Savings Bank")
+with a built-in "why are deposits declining?" story.
+
+The data is made up. Customers, balances and events are simulated month by
+month, and several realistic drivers are planted in it, plus noise and red
+herrings, so that the analysis has something real to find:
+
+  1. RATE GAP       competitor savings rates climb while ours barely move; rate-
+                    sensitive (mostly wealthier, online-savvy) customers move
+                    money out. Big dollars, few accounts.
+  2. DIRECT DEPOSIT customers who lose payroll direct deposit drift away.
+                    A leading indicator.
+  3. FEE CHANGE     a new maintenance fee on low-balance checking triggers many
+                    closures, but tiny dollars (a RED HERRING for dollar impact).
+  4. BRANCH CLOSURE branches close in two states; branch-oriented and older
+                    customers there pull money out (a natural experiment).
+  5. BONUS CAMPAIGNS two sign-up-bonus ad campaigns bring in "hot money" that
+                    leaves soon after the bonus is paid.
+  6. NOISE          seasonality (tax season, holiday bonuses), random shocks,
+                    complaints, normal churn.
+
+Optionally injects realistic data-quality problems (duplicates, formatting
+issues, negative balances, missing months) so the cleaning step has work to do.
+
+Usage:
+    python src/01_generate_data.py                # messy data, seed 42
+    python src/01_generate_data.py --clean        # no injected problems
+    python src/01_generate_data.py --seed 7
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Scenario configuration (change these to build different stories)
+# ---------------------------------------------------------------------------
+N_EXISTING = 14_000            # customers already at the bank when the data starts
+N_NEW = 6_000                  # customers acquired during the 36-month window
+N_MONTHS = 36
+FIRST_MONTH = np.datetime64("2023-12", "M")   # month index 0 -> Dec 2023, index 35 -> Nov 2026
+
+CAMPAIGN_MONTHS = [5, 6, 7, 21, 22, 23]       # sign-up-bonus ad campaigns
+FEE_CHANGE_MONTH = 14                         # Feb 2025
+BRANCH_NOTICE_MONTH = 19                      # Jul 2025 (closure announced)
+BRANCH_CLOSE_START, BRANCH_CLOSE_END = 20, 26  # Aug 2025 - Feb 2026
+BRANCH_STATES = ["VA", "GA"]
+RATE_COEF = 0.004              # how strongly the rate gap pushes money out
+DD_LOSS_HAZARD = 0.006         # monthly chance a customer loses direct deposit
+
+WEALTH = ["Mass Market", "Mass Affluent", "Affluent", "High Net Worth"]
+WEALTH_P = [0.55, 0.28, 0.14, 0.03]
+ASSET_BAND = {
+    "Mass Market": "Under $50K",
+    "Mass Affluent": "$50K-$250K",
+    "Affluent": "$250K-$1M",
+    "High Net Worth": "$1M+",
+}
+AGE = ["18-24", "25-34", "35-44", "45-54", "55-64", "65+"]
+AGE_P = [0.08, 0.22, 0.20, 0.19, 0.17, 0.14]
+STATES = ["NC", "SC", "VA", "GA", "TN", "FL", "TX", "CA", "WA"]
+STATE_P = [0.30, 0.12, 0.14, 0.12, 0.08, 0.10, 0.07, 0.04, 0.03]
+CHANNELS = ["Branch", "Online", "Referral", "Paid Search", "Social", "Direct Mail"]
+PAID = ["Paid Search", "Social", "Direct Mail"]
+PRODUCTS = ["Checking", "Savings", "CD"]
+
+SENS_BASE = {"Mass Market": 0.3, "Mass Affluent": 0.7, "Affluent": 1.1, "High Net Worth": 1.6}
+DD_PROB = {"Mass Market": 0.55, "Mass Affluent": 0.60, "Affluent": 0.50, "High Net Worth": 0.40}
+P_HAS = {
+    "Savings": {"Mass Market": 0.35, "Mass Affluent": 0.65, "Affluent": 0.85, "High Net Worth": 0.95},
+    "CD": {"Mass Market": 0.03, "Mass Affluent": 0.12, "Affluent": 0.25, "High Net Worth": 0.40},
+}
+MEDIAN = {
+    "Checking": {"Mass Market": 2_500, "Mass Affluent": 9_000, "Affluent": 30_000, "High Net Worth": 120_000},
+    "Savings": {"Mass Market": 4_000, "Mass Affluent": 25_000, "Affluent": 100_000, "High Net Worth": 500_000},
+    "CD": {"Mass Market": 10_000, "Mass Affluent": 30_000, "Affluent": 100_000, "High Net Worth": 400_000},
+}
+SIGMA = {"Checking": 0.8, "Savings": 0.9, "CD": 0.6}
+
+BASE_SPEND = {"Branch": 6_000, "Online": 4_000, "Referral": 3_000,
+              "Paid Search": 12_000, "Social": 8_000, "Direct Mail": 10_000}
+
+
+def month_to_date(idx) -> np.ndarray:
+    """Month index (0 = first month) -> datetime64[D] for the 1st of that month."""
+    idx = np.asarray(idx, dtype="int64")
+    return (FIRST_MONTH + idx.astype("timedelta64[M]")).astype("datetime64[D]")
+
+
+# ---------------------------------------------------------------------------
+# External rates (stylized, NOT real data; swap in FRED/FDIC series if you like)
+# ---------------------------------------------------------------------------
+def build_rates() -> pd.DataFrame:
+    t = np.arange(N_MONTHS)
+    comp = np.interp(t, [0, 12, 24, 35], [1.2, 2.0, 4.6, 4.3])
+    bank = np.interp(t, [0, 35], [0.40, 0.60])
+    return pd.DataFrame({
+        "month_start": month_to_date(t),
+        "competitor_hysa_rate": comp.round(3),
+        "bank_savings_rate": bank.round(3),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Customers
+# ---------------------------------------------------------------------------
+def build_customers(rng: np.random.Generator) -> pd.DataFrame:
+    n = N_EXISTING + N_NEW
+    wealth = rng.choice(WEALTH, n, p=WEALTH_P)
+    age = rng.choice(AGE, n, p=AGE_P)
+    state = rng.choice(STATES, n, p=STATE_P)
+
+    open_idx = np.empty(n, dtype=int)
+    tenure = np.clip(rng.gamma(2.0, 30.0, N_EXISTING), 6, 400).astype(int)
+    open_idx[:N_EXISTING] = -tenure
+    w = np.ones(N_MONTHS)
+    w[CAMPAIGN_MONTHS] += 1.5                         # more signups during campaigns
+    open_idx[N_EXISTING:] = rng.choice(N_MONTHS, N_NEW, p=w / w.sum())
+
+    channel = np.empty(n, dtype=object)
+    channel[:N_EXISTING] = rng.choice(CHANNELS, N_EXISTING, p=[.35, .20, .15, .10, .08, .12])
+    new_idx = open_idx[N_EXISTING:]
+    in_campaign = np.isin(new_idx, CAMPAIGN_MONTHS)
+    ch_campaign = rng.choice(CHANNELS, N_NEW, p=[.05, .10, .05, .30, .25, .25])
+    ch_normal = rng.choice(CHANNELS, N_NEW, p=[.15, .25, .15, .20, .15, .10])
+    channel[N_EXISTING:] = np.where(in_campaign, ch_campaign, ch_normal)
+
+    is_paid = np.isin(channel, PAID)
+    bonus = np.zeros(n, dtype=bool)
+    bonus[N_EXISTING:] = in_campaign & is_paid[N_EXISTING:] & (rng.random(N_NEW) < 0.75)
+
+    # Latent traits (NOT exported: the analyst has to infer behavior from the data)
+    sens = (pd.Series(wealth).map(SENS_BASE).to_numpy()
+            * rng.lognormal(0, 0.3, n)
+            * np.where(np.isin(channel, ["Online", "Paid Search", "Social"]), 1.2, 1.0))
+    dd0 = rng.random(n) < pd.Series(wealth).map(DD_PROB).to_numpy()
+
+    return pd.DataFrame({
+        "customer_id": [f"C{i:06d}" for i in range(1, n + 1)],
+        "age_band": age,
+        "state": state,
+        "wealth_segment": wealth,
+        "est_assets_band": pd.Series(wealth).map(ASSET_BAND).to_numpy(),
+        "acquisition_channel": channel,
+        "open_date": month_to_date(open_idx),
+        "is_new_in_window": (np.arange(n) >= N_EXISTING).astype(int),
+        "signup_bonus_flag": bonus.astype(int),
+        "_open_idx": open_idx, "_sens": sens, "_dd0": dd0,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------
+def build_accounts(rng: np.random.Generator, cust: pd.DataFrame) -> pd.DataFrame:
+    n = len(cust)
+    wealth = cust["wealth_segment"].to_numpy()
+    c_open = cust["_open_idx"].to_numpy()
+    c_new = cust["is_new_in_window"].to_numpy().astype(bool)
+    bonus = cust["signup_bonus_flag"].to_numpy().astype(bool)
+
+    parts = []
+    for code, prod in enumerate(PRODUCTS):
+        if prod == "Checking":
+            ix = np.arange(n)
+        else:
+            ix = np.flatnonzero(rng.random(n) < pd.Series(wealth).map(P_HAS[prod]).to_numpy())
+        k = len(ix)
+        med = pd.Series(wealth[ix]).map(MEDIAN[prod]).to_numpy()
+        init = med * rng.lognormal(0, SIGMA[prod], k)
+        open_idx = c_open[ix].copy()
+        if prod != "Checking":
+            offset = rng.integers(0, 3, k)
+            open_idx = np.where(c_new[ix], np.minimum(open_idx + offset, N_MONTHS - 1), open_idx)
+        if prod != "CD":
+            # Bonus seekers park a big deposit to qualify for the bonus
+            init = np.where(bonus[ix], np.maximum(init, rng.uniform(8_000, 25_000, k)), init)
+        term = np.zeros(k, dtype=int)
+        next_mat = np.full(k, 10 ** 6)
+        if prod == "CD":
+            term = rng.choice([6, 12, 18], k, p=[.25, .55, .20])
+            next_mat = np.where(c_new[ix], open_idx + term, rng.integers(0, term))
+        parts.append(pd.DataFrame({
+            "cust_ix": ix, "prod_code": code, "product_type": prod,
+            "open_idx": open_idx, "init_bal": init, "cd_term": term, "next_mat": next_mat,
+        }))
+    acc = pd.concat(parts, ignore_index=True)
+    acc.insert(0, "account_id", [f"A{i:07d}" for i in range(1, len(acc) + 1)])
+    acc.insert(1, "customer_id", cust["customer_id"].to_numpy()[acc["cust_ix"].to_numpy()])
+    return acc
+
+
+# ---------------------------------------------------------------------------
+# Month-by-month simulation
+# ---------------------------------------------------------------------------
+def simulate(rng, cust, acc, rates):
+    nC, nA = len(cust), len(acc)
+    ci = acc["cust_ix"].to_numpy()
+    prod = acc["prod_code"].to_numpy()
+    open_idx = acc["open_idx"].to_numpy()
+    term = acc["cd_term"].to_numpy()
+    next_mat = acc["next_mat"].to_numpy().copy()
+    init_bal = acc["init_bal"].to_numpy()
+
+    sens = cust["_sens"].to_numpy()
+    dd = cust["_dd0"].to_numpy().copy()
+    young = cust["age_band"].isin(["18-24", "25-34"]).to_numpy()
+    bonus_c = cust["signup_bonus_flag"].to_numpy().astype(bool)
+    cust_open_idx = cust["_open_idx"].to_numpy()
+    branch_exposed = (cust["state"].isin(BRANCH_STATES)
+                      & ((cust["acquisition_channel"] == "Branch") | cust["age_band"].isin(["55-64", "65+"]))).to_numpy()
+    in_branch_state = cust["state"].isin(BRANCH_STATES).to_numpy()
+    cust_ids = cust["customer_id"].to_numpy()
+
+    gap = (rates["competitor_hysa_rate"] - rates["bank_savings_rate"]).to_numpy()
+
+    dd_lost_t = np.full(nC, -1)
+    complaint_until = np.full(nC, -1)
+    fee_cust_prev = np.zeros(nC, dtype=bool)
+
+    bal = np.where(open_idx < 0, init_bal, 0.0)
+    alive = np.ones(nA, dtype=bool)
+    close_idx = np.full(nA, -1)
+
+    is_chk, is_sav, is_cd = prod == 0, prod == 1, prod == 2
+    not_cd = ~is_cd
+    bonus_a = bonus_c[ci] & not_cd
+
+    out_ix, out_month, out_bal, out_closed = [], [], [], []
+    dd_hist = np.full((nC, N_MONTHS), -1, dtype=np.int8)
+    events = []  # (customer_ix, month_idx, type)
+
+    for t in range(N_MONTHS):
+        cal_month = int((FIRST_MONTH + np.timedelta64(t, "M")).astype(int) % 12) + 1
+
+        # --- who is open this month -----------------------------------------
+        opening = alive & (open_idx == t)
+        bal[opening] = init_bal[opening]
+        active = alive & (open_idx <= t)
+        existing = active & ~opening
+        cust_has_open = np.bincount(ci[active], minlength=nC) > 0
+        cust_seasoned = cust_has_open & (cust_open_idx < t)
+        bal_prev = bal.copy()
+
+        # --- customer-level events ------------------------------------------
+        lose = dd & cust_seasoned & (rng.random(nC) < DD_LOSS_HAZARD * np.where(young, 1.6, 1.0))
+        dd[lose] = False
+        dd_lost_t[lose] = t
+        post_dd = (dd_lost_t >= 0) & (~dd)
+
+        p_complaint = 0.004 + 0.02 * fee_cust_prev
+        new_c = cust_seasoned & (rng.random(nC) < p_complaint)
+        complaint_until[new_c] = t + 2
+        for j in np.flatnonzero(new_c):
+            events.append((j, t, "complaint"))
+        complaint_now = complaint_until >= t
+
+        if t == BRANCH_NOTICE_MONTH:
+            for j in np.flatnonzero(in_branch_state & cust_has_open):
+                events.append((j, t, "branch_closure_notice"))
+
+        in_branch_window = BRANCH_CLOSE_START <= t <= BRANCH_CLOSE_END
+
+        # --- balance dynamics for checking / savings -------------------------
+        sens_a = sens[ci]
+        gap_excess = max(0.0, gap[t] - 1.0)
+        rate_out = np.minimum(0.35, RATE_COEF * sens_a * gap_excess) * np.array([0.35, 1.0, 0.0])[prod]
+        dd_out = post_dd[ci] * np.array([0.20, 0.01, 0.0])[prod]
+        branch_out = np.zeros(nA)
+        if in_branch_window:
+            branch_out = (branch_exposed[ci] * 0.05 * (0.8 ** (t - BRANCH_CLOSE_START))
+                          * np.array([1.0, 1.0, 0.0])[prod])
+        complaint_out = complaint_now[ci] * 0.03 * np.array([1.0, 1.0, 0.0])[prod]
+        season = np.array([{1: .01, 4: -.04, 12: .03}.get(cal_month, 0.0),
+                           {4: -.02}.get(cal_month, 0.0), 0.0])[prod]
+        drift = np.array([0.003, 0.004, 0.0])[prod]
+        noise = rng.normal(0, 1, nA) * np.array([0.07, 0.02, 0.0])[prod]
+        change = np.maximum(drift + season + noise - rate_out - dd_out - branch_out - complaint_out, -0.9)
+        new_bal = np.where(existing & not_cd, bal * (1 + change), bal)
+
+        # --- closures ---------------------------------------------------------
+        fee_flag = (t >= FEE_CHANGE_MONTH) & is_chk & (bal_prev < 1_500) & (~dd[ci]) & existing
+        hz = np.array([0.0015, 0.0008, 0.0])[prod]
+        hz = hz + post_dd[ci] * np.array([0.03, 0.005, 0.0])[prod]
+        hz = hz + fee_flag * (0.03 if t < FEE_CHANGE_MONTH + 6 else 0.008)
+        hz = hz + complaint_now[ci] * 0.025 * not_cd
+        if in_branch_window:
+            hz = hz + branch_exposed[ci] * 0.02 * not_cd
+        close_now = existing & not_cd & (rng.random(nA) < hz)
+
+        age_a = t - open_idx
+        bonus_close = existing & bonus_a & (age_a >= 3) & (age_a <= 8) & (rng.random(nA) < 0.30)
+
+        mat = existing & is_cd & (next_mat == t)
+        p_leave = np.clip(0.12 + 0.08 * sens_a * gap_excess, 0, 0.8)
+        cd_close = mat & (rng.random(nA) < p_leave)
+        renew = mat & ~cd_close
+        new_bal = np.where(renew, new_bal * 1.03, new_bal)
+        next_mat = np.where(renew, next_mat + term, next_mat)
+
+        # Customers who close checking often leave entirely
+        chk_closed_c = np.unique(ci[(close_now | bonus_close) & is_chk])
+        exit_c = np.zeros(nC, dtype=bool)
+        exit_c[chk_closed_c] = rng.random(len(chk_closed_c)) < 0.6
+        exit_acc = existing & exit_c[ci]
+
+        closing = close_now | bonus_close | cd_close | exit_acc
+
+        # --- fee events (customer-level, for the service_events table) --------
+        fee_cust = np.zeros(nC, dtype=bool)
+        fee_cust[ci[fee_flag]] = True
+        for j in np.flatnonzero(fee_cust):
+            events.append((j, t, "maintenance_fee"))
+        fee_cust_prev = fee_cust
+
+        # --- commit -----------------------------------------------------------
+        bal = np.where(closing, 0.0, new_bal)
+        out_ix.append(np.flatnonzero(active))
+        out_month.append(np.full(active.sum(), t))
+        out_bal.append(bal[active])
+        out_closed.append(closing[active])
+        alive = alive & ~closing
+        close_idx[closing] = t
+
+        dd_hist[:, t] = np.where(cust_has_open, dd.astype(np.int8), -1)
+
+    # ---- assemble tables ------------------------------------------------------
+    ix = np.concatenate(out_ix)
+    balances = pd.DataFrame({
+        "account_id": acc["account_id"].to_numpy()[ix],
+        "month_start": month_to_date(np.concatenate(out_month)),
+        "end_balance": np.concatenate(out_bal).round(2),
+        "status": np.where(np.concatenate(out_closed), "closed", "open"),
+        "_acc_ix": ix,
+        "_month_idx": np.concatenate(out_month),
+    })
+
+    acc = acc.copy()
+    acc["close_idx"] = close_idx
+    cs, ms = np.nonzero(dd_hist >= 0)
+    direct_deposit = pd.DataFrame({
+        "customer_id": cust_ids[cs],
+        "month_start": month_to_date(ms),
+        "has_direct_deposit": dd_hist[cs, ms].astype(int),
+    })
+    ev = pd.DataFrame(events, columns=["c_ix", "m", "event_type"])
+    service_events = pd.DataFrame({
+        "customer_id": cust_ids[ev["c_ix"].to_numpy()],
+        "event_month": month_to_date(ev["m"].to_numpy()),
+        "event_type": ev["event_type"],
+    })
+    return balances, acc, direct_deposit, service_events
+
+
+def build_marketing(rng) -> pd.DataFrame:
+    rows = []
+    for t in range(N_MONTHS):
+        for ch in CHANNELS:
+            mult = 2.5 if (t in CAMPAIGN_MONTHS and ch in PAID) else 1.0
+            rows.append((month_to_date(t), ch, round(BASE_SPEND[ch] * mult * rng.normal(1, 0.05), 2)))
+    return pd.DataFrame(rows, columns=["month_start", "channel", "spend"])
+
+
+# ---------------------------------------------------------------------------
+# Realistic mess (so the cleaning step has something to do)
+# ---------------------------------------------------------------------------
+def inject_mess(rng, customers, accounts, balances):
+    # 1) messy state values: lower-case + stray whitespace, and some blanks
+    n = len(customers)
+    fmt = rng.choice(n, int(n * 0.005), replace=False)
+    customers.loc[fmt, "state"] = customers.loc[fmt, "state"].str.lower() + " "
+    blank = rng.choice(np.setdiff1d(np.arange(n), fmt), int(n * 0.003), replace=False)
+    customers.loc[blank, "state"] = None
+
+    # 2) negative balances on savings/CD (impossible: sign-flip errors)
+    prod_by_acc = accounts.set_index("account_id")["product_type"]
+    b_prod = balances["account_id"].map(prod_by_acc)
+    cand = np.flatnonzero(((b_prod != "Checking") & (balances["end_balance"] > 0)).to_numpy())
+    flip = rng.choice(cand, 25, replace=False)
+    balances.loc[balances.index[flip], "end_balance"] *= -1
+
+    # 3) missing monthly rows (an ETL job that silently skipped some records)
+    open_idx = accounts.set_index("account_id")["open_idx"]
+    b_open = balances["account_id"].map(open_idx)
+    cand = np.flatnonzero(((balances["status"] == "open") & (balances["_month_idx"] > b_open)
+                           & (balances["_month_idx"] >= 1)).to_numpy())
+    drop = rng.choice(cand, 300, replace=False)
+    balances = balances.drop(balances.index[drop])
+
+    # 4) exact duplicate rows (a re-run of a load job)
+    dups = balances.sample(150, random_state=1)
+    balances = pd.concat([balances, dups], ignore_index=True).sample(frac=1, random_state=2).reset_index(drop=True)
+    return customers, balances
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--clean", action="store_true", help="skip injecting data-quality problems")
+    ap.add_argument("--out", default=None, help="output folder (default: <repo>/data/raw)")
+    args = ap.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    out = Path(args.out) if args.out else root / "data" / "raw"
+    out.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(args.seed)
+
+    rates = build_rates()
+    customers = build_customers(rng)
+    accounts = build_accounts(rng, customers)
+    balances, accounts, direct_deposit, service_events = simulate(rng, customers, accounts, rates)
+    marketing = build_marketing(rng)
+
+    close_dates = pd.Series(month_to_date(accounts["close_idx"].clip(lower=0).to_numpy()))
+    close_dates = close_dates.where(accounts["close_idx"].to_numpy() >= 0)
+    acct_out = pd.DataFrame({
+        "account_id": accounts["account_id"].to_numpy(),
+        "customer_id": accounts["customer_id"].to_numpy(),
+        "product_type": accounts["product_type"].to_numpy(),
+        "open_date": month_to_date(accounts["open_idx"].to_numpy()),
+        "close_date": close_dates,
+        "cd_term_months": accounts["cd_term"].where(accounts["cd_term"] > 0).to_numpy(),
+    })
+
+    if not args.clean:
+        customers, balances = inject_mess(rng, customers, accounts, balances)
+
+    customers_out = customers[[c for c in customers.columns if not c.startswith("_")]]
+    balances_out = balances[["account_id", "month_start", "end_balance", "status"]]
+
+    customers_out.to_csv(out / "customers.csv", index=False)
+    acct_out.to_csv(out / "accounts.csv", index=False)
+    balances_out.to_csv(out / "monthly_balances.csv", index=False)
+    direct_deposit.to_csv(out / "direct_deposit_status.csv", index=False)
+    service_events.to_csv(out / "service_events.csv", index=False)
+    marketing.to_csv(out / "marketing_spend.csv", index=False)
+    rates.to_csv(out / "market_rates.csv", index=False)
+
+    # Quick sanity print
+    tot = (balances.assign(m=balances["_month_idx"]).groupby("m")["end_balance"].sum() / 1e6).round(1)
+    print(f"Wrote 7 files to {out}")
+    print(f"customers={len(customers_out):,} accounts={len(acct_out):,} balance_rows={len(balances_out):,}")
+    print("Total deposits ($M) at months 0,6,12,18,24,30,35:",
+          [float(tot.get(i, np.nan)) for i in (0, 6, 12, 18, 24, 30, 35)])
+
+
+if __name__ == "__main__":
+    main()
